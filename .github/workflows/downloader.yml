@@ -107,6 +107,8 @@ jobs:
           timeout 5 wgcf generate || true
           if [ -f wgcf-profile.conf ]; then
             sed -i 's/engage.cloudflareclient.com/162.159.192.1/g' wgcf-profile.conf || true
+            cp wgcf-profile.conf wgcf-profile-dual.conf || true
+            python3 -c "from pathlib import Path; p=Path('wgcf-profile.conf'); o=[]; [o.append(f\"{l.split('=',1)[0].strip()} = {', '.join(x.strip() for x in l.split('=',1)[1].split(',') if x.strip() and ':' not in x)}\") if ('=' in l and l.split('=',1)[0].strip().lower() in ('address','allowedips','dns') and any(x.strip() and ':' not in x for x in l.split('=',1)[1].split(','))) else (o.append('DNS = 1.1.1.1, 1.0.0.1') if ('=' in l and l.split('=',1)[0].strip().lower()=='dns') else (None if ('=' in l and l.split('=',1)[0].strip().lower() in ('address','allowedips')) else o.append(l))) for l in p.read_text().splitlines()]; p.write_text('\n'.join(o)+'\n')" || true
             sed -i 's/^MTU = .*/MTU = 1280/g' wgcf-profile.conf || true
             grep -q "^MTU" wgcf-profile.conf || sed -i '/^\[Interface\]/a MTU = 1280' wgcf-profile.conf || true
 
@@ -123,9 +125,11 @@ jobs:
             nohup /usr/local/bin/wireproxy -c wireproxy.conf </dev/null >/tmp/wireproxy.log 2>&1 &
             disown || true
 
-            for i in 1 2 3 4; do
-              if curl -s --connect-timeout 2 --max-time 3 --proxy http://127.0.0.1:8080 https://www.cloudflare.com/cdn-cgi/trace | grep -q "warp=on"; then
-                echo "Cloudflare WARP proxy is READY!"
+            for i in 1 2 3 4 5; do
+              TRACE_OUT=$(curl -s --connect-timeout 2 --max-time 3 --proxy http://127.0.0.1:8080 https://www.cloudflare.com/cdn-cgi/trace || true)
+              if echo "$TRACE_OUT" | grep -q "warp=on"; then
+                WARP_IP=$(echo "$TRACE_OUT" | grep "^ip=" | head -n 1 || true)
+                echo "Cloudflare WARP IPv4 proxy is READY! (${WARP_IP})"
                 break
               fi
               sleep 1

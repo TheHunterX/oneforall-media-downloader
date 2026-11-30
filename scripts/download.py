@@ -1329,12 +1329,37 @@ def _verify_warp_youtube(proxy_url: str) -> bool:
     except Exception:
         return False
 
-def rotate_warp_proxy(attempt: int = 1) -> Optional[str]:
+def _strip_wgcf_ipv6(conf_text: str) -> str:
+    """Strip IPv6 addresses, DNS, and ::/0 routes from a WireGuard profile so wireproxy uses IPv4-only egress."""
+    out_lines = []
+    for line in conf_text.splitlines():
+        s = line.strip()
+        if "=" in s:
+            k, v = s.split("=", 1)
+            kl = k.strip().lower()
+            if kl in ("address", "allowedips", "dns"):
+                v4_parts = [x.strip() for x in v.split(",") if x.strip() and ":" not in x]
+                if v4_parts:
+                    out_lines.append(f"{k.strip()} = {', '.join(v4_parts)}")
+                elif kl == "dns":
+                    out_lines.append("DNS = 1.1.1.1, 1.0.0.1")
+                continue
+        out_lines.append(line)
+    return "\n".join(out_lines) + "\n"
+
+def rotate_warp_proxy(attempt: int = 1, ipv4_only: bool = True) -> Optional[str]:
     """Spin up a fresh wgcf/wireproxy tunnel on an isolated port (8081+) WITHOUT killing the active tunnel first."""
     if os.name == "nt" or not Path("/usr/local/bin/wireproxy").exists():
         return None
-    # Cycle through alternate Cloudflare WARP anycast endpoints (different from primary 192.1)
-    endpoints = ["162.159.193.1:2408", "162.159.192.2:2408", "162.159.195.1:2408", "162.159.192.1:2408"]
+    # Proven healthy Cloudflare WARP anycast endpoints (omitting flaky 193.1:2408 first attempt)
+    endpoints = [
+        "162.159.192.2:2408",
+        "162.159.195.1:2408",
+        "162.159.192.5:2408",
+        "162.159.192.1:2408",
+        "162.159.195.2:2408",
+        "162.159.193.2:2408",
+    ]
     ep = endpoints[(attempt - 1) % len(endpoints)]
     new_http_port = 8080 + attempt
     new_socks_port = 1080 + attempt
@@ -1350,14 +1375,18 @@ def rotate_warp_proxy(attempt: int = 1) -> Optional[str]:
 
         prof = rot_dir / "wgcf-profile.conf"
         if not prof.exists():
-            fallback_prof = Path("wgcf-profile.conf")
-            if fallback_prof.exists():
-                shutil.copy2(fallback_prof, prof)
-            else:
+            for fb_name in ("wgcf-profile-dual.conf", "wgcf-profile.conf"):
+                fallback_prof = Path(fb_name)
+                if fallback_prof.exists():
+                    shutil.copy2(fallback_prof, prof)
+                    break
+            if not prof.exists():
                 return None
 
         prof_txt = prof.read_text(encoding='utf-8')
         updated_prof = re.sub(r'(?m)^Endpoint\s*=.*$', f'Endpoint = {ep}', prof_txt)
+        if ipv4_only:
+            updated_prof = _strip_wgcf_ipv6(updated_prof)
         if re.search(r'(?m)^MTU\s*=', updated_prof):
             updated_prof = re.sub(r'(?m)^MTU\s*=.*$', 'MTU = 1280', updated_prof)
         else:
@@ -1380,8 +1409,9 @@ def rotate_warp_proxy(attempt: int = 1) -> Optional[str]:
             start_new_session=True,
             env=clean_env
         )
-        for _ in range(5):
-            time.sleep(0.8)
+        mode_tag = "ipv4" if ipv4_only else "dual"
+        for _ in range(6):
+            time.sleep(0.6)
             res = subprocess.run(
                 ["curl", "-fsS", "--connect-timeout", "2", "--max-time", "3", "--proxy", new_proxy, "https://www.cloudflare.com/cdn-cgi/trace"],
                 capture_output=True,
@@ -1391,10 +1421,11 @@ def rotate_warp_proxy(attempt: int = 1) -> Optional[str]:
             )
             if res.returncode == 0 and "warp=on" in res.stdout:
                 ip_line = next((l.strip() for l in res.stdout.splitlines() if l.startswith("ip=")), "ip=rotated")
+                colo_line = next((l.strip() for l in res.stdout.splitlines() if l.startswith("colo=")), "")
                 if _verify_warp_youtube(new_proxy):
-                    log(f"WARP IP rotation #{attempt} READY on {new_proxy} (endpoint={ep}, exit_{ip_line})!")
+                    log(f"WARP IP rotation #{attempt} ({mode_tag}) READY on {new_proxy} (endpoint={ep}, exit_{ip_line}, {colo_line})!")
                     return new_proxy
-                log(f"WARP rotation #{attempt} connected edge (endpoint={ep}) but YouTube timed out; trying next endpoint...")
+                log(f"WARP rotation #{attempt} ({mode_tag}) connected edge (endpoint={ep}) but YouTube timed out; trying next...")
                 break
         try:
             proc.kill()
@@ -1402,6 +1433,139 @@ def rotate_warp_proxy(attempt: int = 1) -> Optional[str]:
             pass
     except Exception as re_err:
         log(f"WARP rotation #{attempt} note: {re_err}")
+    return None
+
+def _summarize_yt_output(txt: str) -> str:
+    """Extract informative yt-dlp/PO-token/error lines without generic cookie-export wiki boilerplate."""
+    if not txt:
+        return ""
+    keep = []
+    for raw_line in txt.splitlines():
+        s = raw_line.strip()
+        if not s:
+            continue
+        if any(k in s for k in ("[pot", "PO Token", "player API JSON", "Generating a", "ERROR:", "WARNING:", "Destination:", "100% of", "[Merger]", "[ExtractAudio]")):
+            cleaned = re.sub(r'\s*See\s+https://github\.com/yt-dlp/yt-dlp/wiki/.*$', '', s).strip()
+            if cleaned and cleaned not in keep:
+                keep.append(cleaned[:180])
+    if keep:
+        return " | ".join(keep[-6:])
+    return txt.strip()[-250:]
+
+def _download_youtube_invidious(clean_id: str, output_dir: Path, fmt: str, proxy: Optional[str] = None) -> Optional[Path]:
+    """Last-resort public Invidious API fallback when YouTube datacenter/WARP IPs are all bot-blocked."""
+    is_audio = fmt == "audio-mp3"
+    max_h = 1080 if fmt in ("video-1080p", "video-best") else (720 if fmt == "video-720p" else (480 if fmt == "video-480p" else 360))
+    final_output_file = output_dir / f"{clean_id}_OneForAllHub.{'mp3' if is_audio else 'mp4'}"
+
+    hosts = []
+    try:
+        req = urllib.request.Request("https://api.invidious.io/instances.json?sort_by=health", headers={"User-Agent": GENERIC_CHROME_UA})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            invs = json.loads(r.read().decode("utf-8", errors="replace"))
+        for entry in invs:
+            if isinstance(entry, list) and len(entry) == 2 and isinstance(entry[1], dict):
+                name, info = entry[0], entry[1]
+                if info.get("type") == "https" and info.get("api") and name:
+                    hosts.append(f"https://{name}")
+    except Exception as ie:
+        log(f"Invidious directory lookup note: {ie}")
+
+    for fb in ("https://yt.chocolatemoo53.com", "https://inv.nadeko.net", "https://invidious.nerdvpn.de", "https://yewtu.be"):
+        if fb not in hosts:
+            hosts.append(fb)
+
+    def _fetch_stream_with_fallback(direct_u: str, local_u: str, dest: Path) -> bool:
+        for cand_u in (direct_u, local_u):
+            if not cand_u:
+                continue
+            for p_opt in (None, proxy) if proxy else (None,):
+                if download_stream_url(cand_u, dest, headers={"User-Agent": GENERIC_CHROME_UA}, proxy=p_opt):
+                    try:
+                        head = dest.read_bytes()[:128].lower()
+                        if b"<html" not in head and b"<!doctype" not in head and dest.stat().st_size > 10000:
+                            return True
+                    except Exception:
+                        pass
+                    try:
+                        dest.unlink()
+                    except Exception:
+                        pass
+        return False
+
+    for host in hosts[:5]:
+        try:
+            log(f"YouTube Engine trying Invidious fallback ({host})...")
+            report_progress(64, "Trying clean Invidious mirror fallback...")
+            api_req = urllib.request.Request(f"{host}/api/v1/videos/{clean_id}", headers={"User-Agent": GENERIC_CHROME_UA})
+            with urllib.request.urlopen(api_req, timeout=10) as r:
+                data = json.loads(r.read().decode("utf-8", errors="replace"))
+            if data.get("error"):
+                continue
+
+            adap = data.get("adaptiveFormats") or []
+            progs = data.get("formatStreams") or []
+
+            audios = [f for f in adap if str(f.get("type", "")).startswith("audio/") and f.get("itag")]
+            audios.sort(key=lambda x: (1 if "mp4a" in str(x.get("type", "")) else 0, int(x.get("bitrate") or 0)), reverse=True)
+
+            if is_audio and audios:
+                chosen = audios[0]
+                itag = str(chosen["itag"])
+                tmp_a = output_dir / f"inv_a_{clean_id}.bin"
+                local_u = f"{host}/latest_version?id={clean_id}&itag={itag}&local=true"
+                if _fetch_stream_with_fallback(chosen.get("url", ""), local_u, tmp_a):
+                    subprocess.run([
+                        "ffmpeg", "-y", "-i", str(tmp_a),
+                        "-vn", "-ar", "44100", "-ac", "2", "-b:a", "192k",
+                        str(final_output_file)
+                    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+                    try: tmp_a.unlink()
+                    except Exception: pass
+                    if final_output_file.exists() and final_output_file.stat().st_size > 1000:
+                        log(f"SUCCESS with Invidious ({host}, Audio MP3 itag={itag}): {final_output_file.name}")
+                        return final_output_file
+
+            if not is_audio:
+                def _parse_h(item):
+                    ql = str(item.get("qualityLabel") or item.get("resolution") or "")
+                    m = re.search(r'(\d+)p', ql)
+                    return int(m.group(1)) if m else 0
+
+                vids = [f for f in adap if str(f.get("type", "")).startswith("video/") and f.get("itag") and 0 < _parse_h(f) <= max_h]
+                vids.sort(key=lambda x: (_parse_h(x), 1 if "mp4" in str(x.get("type", "")) else 0, int(x.get("bitrate") or 0)), reverse=True)
+                if vids and audios:
+                    v_chosen, a_chosen = vids[0], audios[0]
+                    tmp_v = output_dir / f"inv_v_{clean_id}.mp4"
+                    tmp_a = output_dir / f"inv_a_{clean_id}.m4a"
+                    v_ok = _fetch_stream_with_fallback(v_chosen.get("url", ""), f"{host}/latest_version?id={clean_id}&itag={v_chosen['itag']}&local=true", tmp_v)
+                    a_ok = _fetch_stream_with_fallback(a_chosen.get("url", ""), f"{host}/latest_version?id={clean_id}&itag={a_chosen['itag']}&local=true", tmp_a) if v_ok else False
+                    if v_ok and a_ok:
+                        subprocess.run([
+                            "ffmpeg", "-y", "-i", str(tmp_v), "-i", str(tmp_a),
+                            "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart",
+                            str(final_output_file)
+                        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+                        for tf in (tmp_v, tmp_a):
+                            try: tf.unlink()
+                            except Exception: pass
+                        if final_output_file.exists() and final_output_file.stat().st_size > 1000:
+                            log(f"SUCCESS with Invidious ({host}, Adaptive {_parse_h(v_chosen)}p): {final_output_file.name}")
+                            return final_output_file
+                    for tf in (tmp_v, tmp_a):
+                        try: tf.unlink()
+                        except Exception: pass
+
+                p_cands = [f for f in progs if f.get("itag") and (_parse_h(f) <= max_h or _parse_h(f) == 0)]
+                p_cands.sort(key=lambda x: _parse_h(x), reverse=True)
+                if p_cands:
+                    p_chosen = p_cands[0]
+                    local_u = f"{host}/latest_version?id={clean_id}&itag={p_chosen['itag']}&local=true"
+                    if _fetch_stream_with_fallback(p_chosen.get("url", ""), local_u, final_output_file):
+                        log(f"SUCCESS with Invidious ({host}, Progressive itag={p_chosen['itag']}): {final_output_file.name}")
+                        return final_output_file
+        except Exception as ih_err:
+            log(f"Invidious ({host}) note: {ih_err}")
     return None
 
 def download_youtube(url: str, output_dir: Path, fmt: str, proxy: Optional[str] = None) -> Optional[Path]:
@@ -1466,6 +1630,7 @@ def download_youtube(url: str, output_dir: Path, fmt: str, proxy: Optional[str] 
         c_args = get_cookie_args(url) if use_cookies else []
         cmd = [
             *get_ytdlp_cmd(),
+            "--verbose",
             "--no-playlist",
             "--force-ipv4",
             "--socket-timeout", sock_timeout,
@@ -1495,7 +1660,7 @@ def download_youtube(url: str, output_dir: Path, fmt: str, proxy: Optional[str] 
         out_str = ""
         try:
             _, out_str = run_ytdlp_with_progress(cmd, plan_env, timeout=proc_timeout, stage_label="Downloading YouTube stream", max_timeout=420)
-            log(f"Plan output summary: {out_str[-250:]}")
+            log(f"Plan output summary: {_summarize_yt_output(out_str)}")
             _scan_yt_errors(out_str, was_proxy=bool(use_proxy and proxy))
             f = get_latest_file(output_dir, prefer_video=not is_audio)
             if f and f.stat().st_size > 1000:
@@ -1514,20 +1679,26 @@ def download_youtube(url: str, output_dir: Path, fmt: str, proxy: Optional[str] 
             log("Primary WARP tunnel cannot reach youtube.com/generate_204; rotating WARP endpoint immediately...")
             for rot in (1, 2, 3):
                 rot_tried.add(rot)
-                new_proxy = rotate_warp_proxy(rot)
+                new_proxy = rotate_warp_proxy(rot, ipv4_only=(rot < 3))
                 if new_proxy:
                     proxy = new_proxy
                     _set_proxy_env(proxy)
                     warp_healthy = True
                     break
 
-    # Phase A: Primary WARP + BGUtil PO-Token (fetch_pot=always) with up to 3 automatic WARP IP rotations
-    rot_triggers = ("not a bot", "pass cookies", "Sign in", "Failed to extract", "HTTP Error 403", "HTTP Error 429", "timed out", "TransportError", "Remote end closed", "Unable to download")
+    # Phase A: Primary WARP IPv4 + BGUtil PO-Token + VisionOS/TV_Embedded + up to 3 WARP rotations (IPv4 -> Dual-Stack)
+    rot_triggers = ("not a bot", "pass cookies", "Sign in", "Failed to extract", "HTTP Error 403", "HTTP Error 429", "timed out", "TransportError", "Remote end closed", "Unable to download", "content isn", "Video unavailable")
+    primary_args = ["--extractor-args", "youtube:player_client=mweb,web,web_embedded;fetch_pot=always", "--extractor-args", bgutil_arg]
+    tv_vis_args = ["--extractor-args", "youtube:player_client=tv_embedded,visionos"]
     if proxy and warp_healthy:
-        primary_args = ["--extractor-args", "youtube:player_client=mweb,web,web_embedded;fetch_pot=always", "--extractor-args", bgutil_arg]
         f, out_s = _run_yt_plan("WARP + BGUtil PO-Token (mweb/web, fetch_pot=always)", False, primary_args, True, sock_timeout="6", proc_timeout=35)
         if f:
             return f
+        if not diag["geo_warp"]:
+            f, out_s2 = _run_yt_plan("WARP VisionOS/TV-Embedded", False, tv_vis_args, True, sock_timeout="6", proc_timeout=35)
+            if f:
+                return f
+            out_s = out_s + "\n" + out_s2
         if not diag["geo_warp"] and (any(sig in out_s for sig in rot_triggers) or not out_s):
             if "timed out" in out_s or not out_s:
                 warp_healthy = False
@@ -1535,29 +1706,37 @@ def download_youtube(url: str, output_dir: Path, fmt: str, proxy: Optional[str] 
                 if rot in rot_tried:
                     continue
                 rot_tried.add(rot)
-                report_progress(54, f"Rotating Cloudflare WARP tunnel for clean IP (attempt {rot}/3)...")
-                new_proxy = rotate_warp_proxy(rot)
+                use_v4 = (rot < 3)
+                report_progress(54, f"Rotating Cloudflare WARP tunnel ({'IPv4' if use_v4 else 'IPv6'} attempt {rot}/3)...")
+                new_proxy = rotate_warp_proxy(rot, ipv4_only=use_v4)
                 if new_proxy:
                     proxy = new_proxy
                     _set_proxy_env(proxy)
                     warp_healthy = True
-                    f, out_s = _run_yt_plan(f"WARP Rotated #{rot} + BGUtil PO-Token (fetch_pot=always)", False, primary_args, True, sock_timeout="6", proc_timeout=35)
+                    f, out_s = _run_yt_plan(f"WARP Rotated #{rot} + BGUtil PO-Token", False, primary_args, True, sock_timeout="6", proc_timeout=35)
                     if f:
                         return f
+                    if not diag["geo_warp"]:
+                        f, out_s2 = _run_yt_plan(f"WARP Rotated #{rot} VisionOS/TV-Embedded", False, tv_vis_args, True, sock_timeout="6", proc_timeout=35)
+                        if f:
+                            return f
+                        out_s = out_s + "\n" + out_s2
                     if diag["geo_warp"]:
                         break
                     if "timed out" in out_s or not out_s:
                         warp_healthy = False
 
-    # Phase B: Secondary yt-dlp plans (skipping broken WARP if all tunnels timed out)
+    # Phase B: Secondary yt-dlp plans across Android VR, VisionOS, TV Embedded & Direct
     secondary_plans = []
     if proxy and warp_healthy and not diag["geo_warp"]:
+        secondary_plans.append(("WARP Android VR / Android client", False, ["--extractor-args", "youtube:player_client=android_vr,android"], True, "6"))
         secondary_plans.append(("WARP + BGUtil (tv_embedded/safari, fetch_pot=always)", False, ["--extractor-args", "youtube:player_client=tv_embedded,web_safari;fetch_pot=always", "--extractor-args", bgutil_arg], True, "6"))
         if has_cookies:
-            secondary_plans.append(("WARP + BGUtil + Cookies", True, ["--extractor-args", "youtube:player_client=web,mweb,tv_embedded;fetch_pot=always", "--extractor-args", bgutil_arg], True, "6"))
-        secondary_plans.append(("WARP Android/VisionOS client", False, ["--extractor-args", "youtube:player_client=default,-web,android", "--extractor-args", "youtube:player_skip=configs"], True, "6"))
+            secondary_plans.append(("WARP VisionOS/TV + Cookies", True, ["--extractor-args", "youtube:player_client=tv_embedded,visionos,web;fetch_pot=always", "--extractor-args", bgutil_arg], True, "6"))
 
-    secondary_plans.append(("Direct + BGUtil PO-Token (mweb/web, fetch_pot=always)", False, ["--extractor-args", "youtube:player_client=mweb,web,web_embedded;fetch_pot=always", "--extractor-args", bgutil_arg], False, "6"))
+    secondary_plans.append(("Direct VisionOS/TV-Embedded", False, tv_vis_args, False, "6"))
+    secondary_plans.append(("Direct + BGUtil PO-Token (mweb/web, fetch_pot=always)", False, primary_args, False, "6"))
+    secondary_plans.append(("Direct Android VR / Android client", False, ["--extractor-args", "youtube:player_client=android_vr,android"], False, "6"))
     secondary_plans.append(("Direct + BGUtil PO-Token (tv_embedded/safari)", False, ["--extractor-args", "youtube:player_client=tv_embedded,web_safari;fetch_pot=always", "--extractor-args", bgutil_arg], False, "6"))
     if has_cookies:
         secondary_plans.append(("Direct + BGUtil + Cookies", True, ["--extractor-args", "youtube:player_client=web,mweb,tv_embedded;fetch_pot=always", "--extractor-args", bgutil_arg], False, "6"))
@@ -1572,9 +1751,9 @@ def download_youtube(url: str, output_dir: Path, fmt: str, proxy: Optional[str] 
         if diag["geo_direct"] and (diag["geo_warp"] or not proxy or not warp_healthy):
             break
 
-    if not (diag["geo_direct"] and (diag["geo_warp"] or not warp_healthy)):
-        # Fallback: Native pytubefix v11 engine (bounded 25s socket timeout)
-        log("Invoking native pytubefix fallback engine (WEB/MWEB Auto-PO-Token + Adaptive Mux)...")
+    if not (diag["geo_direct"] and (diag["geo_warp"] or not proxy or not warp_healthy)):
+        # Fallback: Native pytubefix v11 engine (VISION_OS/ANDROID_VR/TV/WEB/MWEB)
+        log("Invoking native pytubefix fallback engine (VISION_OS/ANDROID_VR/TV/WEB + Adaptive Mux)...")
         report_progress(60, "Downloading via high-speed native pytubefix engine...")
         import socket as _socket
         _prev_to = _socket.getdefaulttimeout()
@@ -1582,7 +1761,8 @@ def download_youtube(url: str, output_dir: Path, fmt: str, proxy: Optional[str] 
         try:
             from pytubefix import YouTube
             pt_proxies = {"http": proxy, "https": proxy} if (proxy and warp_healthy) else None
-            pt_clients = [("WEB", pt_proxies), ("WEB", None), ("MWEB", None)] if pt_proxies else [("WEB", None), ("MWEB", None)]
+            pt_clients = [("VISION_OS", pt_proxies), ("ANDROID_VR", pt_proxies), ("WEB", pt_proxies)] if pt_proxies else []
+            pt_clients.extend([("VISION_OS", None), ("ANDROID_VR", None), ("TV", None), ("WEB", None), ("MWEB", None)])
             max_h = 1080 if fmt in ("video-1080p", "video-best") else (720 if fmt == "video-720p" else (480 if fmt == "video-480p" else 360))
             for pt_client, pt_p in pt_clients:
                 try:
@@ -1596,7 +1776,7 @@ def download_youtube(url: str, output_dir: Path, fmt: str, proxy: Optional[str] 
                                 "ffmpeg", "-y", "-i", str(temp_raw),
                                 "-vn", "-ar", "44100", "-ac", "2", "-b:a", "192k",
                                 str(final_output_file)
-                            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
                             try: temp_raw.unlink()
                             except Exception: pass
                             if final_output_file.exists() and final_output_file.stat().st_size > 1000:
@@ -1617,7 +1797,7 @@ def download_youtube(url: str, output_dir: Path, fmt: str, proxy: Optional[str] 
                                 "ffmpeg", "-y", "-i", str(v_tmp), "-i", str(a_tmp),
                                 "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart",
                                 str(final_output_file)
-                            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
                             for tf in (v_tmp, a_tmp):
                                 try:
                                     if tf.exists(): tf.unlink()
@@ -1642,6 +1822,11 @@ def download_youtube(url: str, output_dir: Path, fmt: str, proxy: Optional[str] 
             log(f"pytubefix engine note: {pfe}")
         finally:
             _socket.setdefaulttimeout(_prev_to)
+
+        # Tier D: Public Healthy Invidious Mirror Fallback
+        inv_file = _download_youtube_invidious(clean_id, output_dir, fmt, proxy=proxy if warp_healthy else None)
+        if inv_file:
+            return inv_file
 
     if diag["geo"]:
         avail_txt = f" (Allowed regions: {diag['geo']})" if diag["geo"] and "specific" not in diag["geo"] else ""
@@ -2025,11 +2210,11 @@ def download_spotify(url: str, output_dir: Path, fmt: str, proxy: Optional[str] 
     bgutil_arg = "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"
     if proxy:
         search_plans.append(("WARP BGUtil PO-Token YouTube Search", yt_query, False, ["--extractor-args", "youtube:player_client=mweb,web;fetch_pot=always", "--extractor-args", bgutil_arg], True, True))
-        search_plans.append(("WARP YouTube Audio Search", yt_query, False, ["--extractor-args", "youtube:player_client=default,-web,android", "--extractor-args", "youtube:player_skip=configs"], True, True))
+        search_plans.append(("WARP VisionOS/TV-Embedded YouTube Search", yt_query, False, ["--extractor-args", "youtube:player_client=tv_embedded,visionos"], True, True))
         if has_cookies:
             search_plans.append(("WARP Authenticated YouTube Search", yt_query, True, ["--extractor-args", "youtube:player_client=default,-android,-ios"], True, True))
+    search_plans.append(("Direct VisionOS/TV-Embedded YouTube Search", yt_query, False, ["--extractor-args", "youtube:player_client=tv_embedded,visionos"], False, True))
     search_plans.append(("Direct BGUtil PO-Token YouTube Search", yt_query, False, ["--extractor-args", "youtube:player_client=mweb,web;fetch_pot=always", "--extractor-args", bgutil_arg], False, True))
-    search_plans.append(("Direct YouTube Audio Search", yt_query, False, ["--extractor-args", "youtube:player_client=default,-web,android", "--extractor-args", "youtube:player_skip=configs"], False, True))
     if has_cookies:
         search_plans.append(("Direct Authenticated YouTube Search", yt_query, True, ["--extractor-args", "youtube:player_client=default,-android,-ios"], False, True))
     # Tier 2: SoundCloud Search Fallback (zero YouTube bot checks!)
@@ -2142,7 +2327,7 @@ def download_general_ytdlp(url: str, output_dir: Path, fmt: str, proxy: Optional
             "-o", f"{clean_id}_OneForAllHub.%(ext)s"
         ]
         if "youtube.com" in url or "youtu.be" in url:
-            c.extend(["--extractor-args", "youtube:player_client=default,-web,android", "--extractor-args", "youtube:player_skip=configs"])
+            c.extend(["--extractor-args", "youtube:player_client=visionos,tv_embedded,android_vr"])
         if use_cookies and cookie_args:
             c.extend(cookie_args)
         if is_audio:
@@ -2196,7 +2381,9 @@ def download_general_ytdlp(url: str, output_dir: Path, fmt: str, proxy: Optional
                 set_error_reason("geo", "")
             elif any(k in out_str for k in ("Sign in to confirm your age", "is age restricted")):
                 set_error_reason("age", "")
-            elif any(k in out_str for k in ("HTTP Error 404", "Video unavailable", "has been removed", "does not exist")):
+            elif any(k in out_str for k in ("HTTP Error 404", "has been removed", "does not exist")) or (
+                "Video unavailable" in out_str and not any(b in out_str.lower() for b in ("content isn", "try again later", "not a bot", "pass cookies", "confirm you"))
+            ):
                 set_error_reason("unavailable", "")
             elif any(k in out_str for k in ("Private video", "login required", "Sign in to view")):
                 set_error_reason("private", "")

@@ -66,10 +66,11 @@ export default async function(args) {
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
-            pass
+            return True
     except Exception as e:
-        # Network jitter or flood control - non-fatal
-        print(f"[ProgressDaemon] Telegram update note: {e}", flush=True)
+        err_s = str(e)
+        print(f"[ProgressDaemon] Telegram update note: {err_s}", flush=True)
+        return "429" not in err_s
 
 def main():
     if len(sys.argv) < 3:
@@ -165,6 +166,23 @@ def main():
     state_path = Path(state_file_path)
     start_time = time.time()
     last_sent_percent = 0
+    last_send_time = 0.0
+    rate_limit_until = 0.0
+
+    def _try_send(pct_val: int, msg_val: str, rem_val: int, force: bool = False) -> bool:
+        nonlocal last_sent_percent, last_send_time, rate_limit_until
+        now = time.time()
+        if not force:
+            if now < rate_limit_until:
+                return False
+            if (pct_val < last_sent_percent + 10) and (now - last_send_time < 5.0):
+                return False
+        ok = send_telegram_update(token, chat_id, message_id, pct_val, msg_val, rem_val, title)
+        last_sent_percent = max(last_sent_percent, pct_val)
+        last_send_time = now
+        if not ok:
+            rate_limit_until = now + 18.0
+        return ok
 
     while time.time() - start_time < 180:  # 3 minute max guard
         updated_from_state = False
@@ -176,7 +194,6 @@ def main():
                     data = json.load(sf)
                 status = data.get("status")
                 if status == "complete":
-                    send_telegram_update(token, chat_id, message_id, 100, "✅ Media ready! Delivering to chat...", 0, title)
                     break
                 elif status == "error":
                     break
@@ -185,8 +202,7 @@ def main():
                     msg = data.get("text", "Processing media streams...")
                     rem = int(data.get("remaining", 3))
                     if pct > last_sent_percent:
-                        send_telegram_update(token, chat_id, message_id, pct, msg, rem, title)
-                        last_sent_percent = pct
+                        _try_send(pct, msg, rem, force=(pct >= 88))
                         updated_from_state = True
             except Exception:
                 pass
@@ -224,10 +240,9 @@ def main():
                 rem = 2
 
             if pct > last_sent_percent:
-                send_telegram_update(token, chat_id, message_id, pct, msg, rem, title)
-                last_sent_percent = pct
+                _try_send(pct, msg, rem)
 
-        time.sleep(1.5)
+        time.sleep(2.0)
 
 if __name__ == "__main__":
     main()

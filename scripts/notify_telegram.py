@@ -2,10 +2,50 @@ import os
 import sys
 import re
 import time
+import random
 import json
 import urllib.request
 import urllib.parse
+import urllib.error
 from pathlib import Path
+
+def _call_tgcloud_run(app_id: str, token: str, payload: dict, timeout: int = 90, label: str = "request", max_attempts: int = 6) -> tuple[bool, dict]:
+    """Invoke TGCloud /manage/run with jittered exponential backoff on 429/5xx transient failures."""
+    url = f"https://cloud.telegram.org/{app_id}/manage/run"
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    retry_codes = {429, 500, 502, 503, 504}
+    backoffs = [4, 8, 14, 22, 35]
+
+    for attempt in range(max_attempts):
+        try:
+            req = urllib.request.Request(url, data=body, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw) if raw else {}
+                return True, data
+        except urllib.error.HTTPError as he:
+            err_body = ""
+            try:
+                err_body = he.read().decode("utf-8", errors="replace")[:200]
+            except Exception:
+                pass
+            if he.code in retry_codes and attempt + 1 < max_attempts:
+                delay = backoffs[min(attempt, len(backoffs) - 1)] + random.uniform(0.5, 2.5)
+                print(f"[Notify] {label} hit HTTP {he.code} ({he.reason}); retrying in {delay:.1f}s ({attempt+1}/{max_attempts})...", flush=True)
+                time.sleep(delay)
+                continue
+            print(f"[Notify] {label} HTTP error {he.code} {he.reason}: {err_body}", flush=True)
+            return False, {"error": f"HTTP {he.code}: {he.reason}", "body": err_body}
+        except Exception as ex:
+            if attempt + 1 < max_attempts:
+                delay = backoffs[min(attempt, len(backoffs) - 1)] + random.uniform(0.5, 2.0)
+                print(f"[Notify] {label} error ({ex}); retrying in {delay:.1f}s ({attempt+1}/{max_attempts})...", flush=True)
+                time.sleep(delay)
+                continue
+            print(f"[Notify] {label} request error: {ex}", flush=True)
+            return False, {"error": str(ex)}
+    return False, {}
 
 def clean_media_filename(name: str, is_audio: bool = False) -> str:
     """Normalize media filename, stripping DASH stream suffixes and double extensions."""
@@ -212,16 +252,11 @@ export default async function(args) {
                 "req_fmt": req_fmt
             }
         }
-        try:
-            req = urllib.request.Request(
-                f"https://cloud.telegram.org/{app_id}/manage/run",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                print(f"[Notify] Failure notice sent to {chat_id_str}: {resp.read().decode('utf-8')}")
-        except Exception as fe:
-            print(f"[Notify] Could not send failure alert: {fe}")
+        ok, data = _call_tgcloud_run(app_id, token, payload, timeout=30, label=f"Failure alert ({chat_id_str})", max_attempts=5)
+        if ok:
+            print(f"[Notify] Failure notice sent to {chat_id_str}: {data}")
+        else:
+            print(f"[Notify] Could not send failure alert after retries: {data}")
         return
 
     # Verify and pre-resolve direct_url to fast blob storage URL before invoking tgcloud V8
@@ -563,21 +598,12 @@ export default async function(args) {
         }
     }
 
-    req = urllib.request.Request(
-        f"https://cloud.telegram.org/{app_id}/manage/run",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json"
-        }
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            print(f"[Notify] Delivery SUCCESS to chat {chat_id_str}: {data}")
-    except Exception as e:
-        print(f"[Notify] Delivery request error: {e}")
+    ok, data = _call_tgcloud_run(app_id, token, payload, timeout=90, label=f"Delivery ({chat_id_str})", max_attempts=6)
+    if ok and data.get("ok") is not False:
+        print(f"[Notify] Delivery SUCCESS to chat {chat_id_str}: {data}")
+    else:
+        print(f"[Notify] Delivery FAILED after retries to chat {chat_id_str}: {data}")
+        sys.exit(1)
 
 if __name__ == "__main__":
     notify_user()
